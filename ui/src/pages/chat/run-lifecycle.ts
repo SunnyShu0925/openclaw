@@ -541,7 +541,10 @@ function applyChatRunLifecycle(host: RunLifecycleHost, options: ReconcileOptions
     retireToolStreamLiveState(host, runId);
   }
   if (options.clearLocalRun) {
-    if (!options.preserveVisibleStream) {
+    // Preserve only a nonempty displayed reply so a terminal row cannot strand the transcript
+    // between the stream and its saved history; an empty/silent stream must still clear so the
+    // transcript does not keep a working indicator after the run settles.
+    if (!options.preserveVisibleStream || !host.chatStream?.trim()) {
       host.chatStream = null;
       host.chatStreamStartedAt = null;
     }
