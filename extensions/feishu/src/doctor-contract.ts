@@ -31,6 +31,7 @@ const streamingAliasMigration = defineChannelAliasMigration({
 
 const LEGACY_COALESCE_FIELDS = ["enabled", "minDelayMs", "maxDelayMs"] as const;
 const LEGACY_HEARTBEAT_FIELDS = ["visibility", "intervalMs"] as const;
+const LEGACY_MARKDOWN_FIELDS = ["mode", "tableMode"] as const;
 const toolsBaseMigration = defineKeyMoveMigration({
   from: ["tools", "base"],
   to: ["tools", "bitable"],
@@ -41,6 +42,13 @@ const toolsBaseMigration = defineKeyMoveMigration({
 function hasLegacyWebhookPath(value: unknown): boolean {
   const path = asObjectRecord(value)?.webhookPath;
   return typeof path === "string" && normalizeFeishuWebhookPath(path) !== path;
+}
+
+function hasLegacyMarkdownFields(value: unknown): boolean {
+  const markdown = asObjectRecord(asObjectRecord(value)?.markdown);
+  return (
+    markdown !== null && LEGACY_MARKDOWN_FIELDS.some((field) => Object.hasOwn(markdown, field))
+  );
 }
 
 function normalizeFeishuLegacyConfigEntries(
@@ -88,6 +96,28 @@ function normalizeFeishuLegacyConfigEntries(
         );
         entry = next;
         changed = true;
+      }
+
+      const markdown = asObjectRecord(entry.markdown);
+      if (markdown) {
+        const removed = LEGACY_MARKDOWN_FIELDS.filter((field) => Object.hasOwn(markdown, field));
+        if (removed.length > 0) {
+          const nextMarkdown = { ...markdown };
+          for (const field of removed) {
+            delete nextMarkdown[field];
+          }
+          params.changes.push(
+            `Removed ${params.pathPrefix}.markdown.{${removed.join(",")}} (legacy Feishu fields were never read by runtime).`,
+          );
+          const next = { ...entry };
+          if (Object.keys(nextMarkdown).length > 0) {
+            next.markdown = nextMarkdown;
+          } else {
+            delete next.markdown;
+          }
+          entry = next;
+          changed = true;
+        }
       }
 
       const path = entry.webhookPath;
@@ -140,6 +170,18 @@ export const legacyConfigRules: ChannelDoctorLegacyConfigRule[] = [
       return (
         toolsBaseMigration.hasLegacy(entry) ||
         hasLegacyAccountStreamingAliases(entry?.accounts, toolsBaseMigration.hasLegacy)
+      );
+    },
+  },
+  {
+    path: ["channels", "feishu"],
+    message:
+      'channels.feishu[.accounts.<id>].markdown mode/tableMode are legacy; use markdown.tables. Run "openclaw doctor --fix".',
+    match: (value) => {
+      const entry = asObjectRecord(value);
+      return (
+        hasLegacyMarkdownFields(entry) ||
+        hasLegacyAccountStreamingAliases(entry?.accounts, hasLegacyMarkdownFields)
       );
     },
   },
