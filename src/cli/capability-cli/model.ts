@@ -120,6 +120,37 @@ async function buildModelProviders(cfg: OpenClawConfig, agentId: string) {
   return [...grouped.values()].toSorted((a, b) => a.provider.localeCompare(b.provider));
 }
 
+async function expandConfiguredModelAlias(
+  raw: string | undefined,
+  cfg: OpenClawConfig,
+  agentId: string,
+): Promise<string | undefined> {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return raw;
+  }
+  const { model, profile } = splitTrailingAuthProfile(trimmed);
+  if (!model || model.includes("/")) {
+    return raw;
+  }
+  const { resolveModelRefWithConfiguredAliases } =
+    await import("../../agents/model-selection-shared.js");
+  const resolved = resolveModelRefWithConfiguredAliases({
+    cfg,
+    agentId,
+    raw: model,
+    defaultProvider: DEFAULT_PROVIDER,
+  });
+  if (!resolved?.alias) {
+    return raw;
+  }
+  const { provider, model: target } = resolved.ref;
+  if (!profile) {
+    return `${provider}/${target}`;
+  }
+  return `${provider}/${splitTrailingAuthProfile(target).model}@${profile}`;
+}
+
 export function registerModelCapabilityCommands(capability: Command): void {
   const model = capability
     .command("model")
@@ -199,15 +230,6 @@ export function registerModelCapabilityCommands(capability: Command): void {
             await import("../../agents/model-selection.js");
           const { hasObservedModelUsage, normalizeUsage } = await import("../../agents/usage.js");
           const { resolveModelRefOverride } = await import("../../shared/model-ref-override.js");
-          const explicitModelOverride = requireProviderModelOverride(requestedModel);
-          if (
-            explicitModelOverride &&
-            !resolveModelRefOverride(splitTrailingAuthProfile(requestedModel ?? "").model).provider
-          ) {
-            throwExpectedCliError(
-              "Model overrides must use the form <provider/model>. Pass --model <provider/model> (optionally <provider/model>@<auth-profile>).",
-            );
-          }
           const cfg = !gateway
             ? await resolveLocalCapabilityRuntimeConfig({
                 commandName: "infer model run",
@@ -216,8 +238,19 @@ export function registerModelCapabilityCommands(capability: Command): void {
               })
             : await captureRuntimeConfigAsyncReader()();
           const agentId = resolveCapabilityProviderAgentId(cfg, agent, "infer model run");
+          const requestedModelRef = await expandConfiguredModelAlias(requestedModel, cfg, agentId);
+          const explicitModelOverride = requireProviderModelOverride(requestedModelRef);
+          if (
+            explicitModelOverride &&
+            !resolveModelRefOverride(splitTrailingAuthProfile(requestedModelRef ?? "").model)
+              .provider
+          ) {
+            throwExpectedCliError(
+              "Model overrides must use the form <provider/model>. Pass --model <provider/model> (optionally <provider/model>@<auth-profile>).",
+            );
+          }
           const modelRef = await canonicalizeCaseOnlyCatalogModelRef({
-            raw: requestedModel,
+            raw: requestedModelRef,
             cfg,
             defaultProvider: DEFAULT_PROVIDER,
             loadCatalog: () => loadModelCatalogForInspection(cfg, agentId),
